@@ -26,6 +26,6 @@ DRY_RUN ativo: nenhuma mensagem real será enviada.
 
 Telefone sempre mascarado. Se aparecer um número inteiro na saída, é bug: pare e reporte.
 
-## Limite
+## O que aparece
 
-O `DRY_RUN` não consulta `deliveries`, então lista também quem seria pulado no envio real.
+Os próximos contatos que ainda não têm linha em `deliveries`, os mesmos que o envio real pegaria. `Nenhum contato pendente.` quer dizer que todos já foram tentados.

@@ -28,3 +28,9 @@ O que já foi feito, tirado do `git log`. Para o porquê, ver [`decisoes.md`](de
 - README reescrito com fluxo, travas, limitações conhecidas e o que eu aprendi.
 - `AGENTS.md` deixou de dizer que não havia controle de reenvio nem retry (ambos existem desde `edf4d49`).
 - Estrutura: `docs/`, `demandas/<id>/`, `.agents/skills/`.
+
+## 22/dez/2026 — Fila anda e falha fica registrada
+
+- Corrigidos quatro defeitos que o README listava como limitação: sempre os mesmos três contatos, `5xx` repetido, falha sem registro e `DRY_RUN` que mostrava quem já recebeu. Ver D-006.
+- Chave com payload inesperado e número `nan` no `.env` agora param com mensagem clara, sem traceback.
+- 22 testes no total. Os novos simulam Supabase e Z-API em memória e rodam o worker várias vezes seguidas.
