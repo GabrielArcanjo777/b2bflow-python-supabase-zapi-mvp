@@ -6,7 +6,7 @@
 
 **O que é:** worker em Python que lê contatos autorizados de uma tabela no Supabase e envia uma mensagem personalizada via Z-API (WhatsApp não oficial).
 
-**O que não é:** produto, disparador em massa, ferramenta de marketing. Não existe cadastro de usuário nem fila. O único estado é a tabela `deliveries` (quem já recebeu).
+**O que não é:** produto, disparador em massa, ferramenta de marketing. Não existe cadastro de usuário nem fila. O único estado é a tabela `deliveries` (quem já foi tentado).
 
 **Regra cardinal:** `DRY_RUN=true` é o padrão. Envio real exige `DRY_RUN=false` **e** `LIVE_SEND_CONFIRM=I_UNDERSTAND`. Nenhuma mudança pode afrouxar isso.
 

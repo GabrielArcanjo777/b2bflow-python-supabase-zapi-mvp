@@ -25,21 +25,30 @@ revoke all privileges on table public.contacts
 revoke all privileges on sequence public.contacts_id_seq
   from anon, authenticated;
 
--- Registro de entregas. Existe por um motivo específico: sem esta tabela, rodar
--- o worker duas vezes manda a mesma mensagem de novo para o mesmo contato.
--- A chave primária em `phone` é o que impede a duplicata.
+-- Registro de entregas. Sem esta tabela, rodar o worker duas vezes manda a mesma
+-- mensagem de novo. A linha entra como 'sending' antes do envio e a chave primária
+-- em `phone` impede duplicata. Quem tem linha aqui não é tentado de novo: para
+-- tentar outra vez, confira no WhatsApp e apague a linha.
 create table if not exists public.deliveries (
   phone text primary key,
-  status text not null default 'sent' check (status in ('sent', 'failed')),
+  status text not null default 'sending',
   attempts integer not null default 1,
   sent_at timestamptz not null default now()
 );
 
+-- Também atualiza a tabela criada por uma versão anterior deste arquivo.
+alter table public.deliveries alter column status set default 'sending';
+alter table public.deliveries drop constraint if exists deliveries_status_check;
+alter table public.deliveries add constraint deliveries_status_check
+  check (status in ('sending', 'sent', 'failed'));
+
 comment on table public.deliveries is
-  'Controle de reenvio do worker. Uma linha por telefone já atendido.';
+  'Controle de reenvio do worker. Uma linha por telefone já tentado.';
+
+comment on column public.deliveries.status is
+  'sending: resultado desconhecido se o worker parou aqui. sent: entregue à Z-API. failed: recusado.';
 
 alter table public.deliveries enable row level security;
 
 revoke all privileges on table public.deliveries
   from anon, authenticated;
-
