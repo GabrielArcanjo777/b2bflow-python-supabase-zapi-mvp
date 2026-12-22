@@ -1,8 +1,10 @@
 import base64
 import json
 import logging
+import math
 import os
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 import requests
@@ -16,9 +18,11 @@ DEFAULT_SEND_DELAY_SECONDS = 1.0
 DEFAULT_DELIVERY_TABLE = "deliveries"
 DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_BACKOFF_SECONDS = 0.5
-# Só faz sentido repetir o que pode melhorar sozinho. 4xx (fora 408/425/429)
-# é erro de requisição: repetir só gasta tempo e aumenta o risco de bloqueio.
-RETRYABLE_STATUS_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
+PAGE_SIZE = 500
+# A Z-API recusou sem processar: repetir depois da espera é seguro.
+RETRYABLE_STATUS_CODES = frozenset({408, 425, 429})
+# O problema é a credencial ou a instância, não este contato: tentar os outros não adianta.
+CONFIGURATION_STATUS_CODES = frozenset({401, 403, 404})
 TRUE_VALUES = {"1", "true", "yes", "y", "sim", "s"}
 FALSE_VALUES = {"0", "false", "no", "n", "nao", "não"}
 LIVE_SEND_CONFIRMATION = "I_UNDERSTAND"
@@ -28,6 +32,76 @@ LIVE_SEND_CONFIRMATION = "I_UNDERSTAND"
 class Contact:
     nome: str
     telefone: str
+
+
+class NotSent(RuntimeError):
+    """A mensagem com certeza não saiu."""
+
+
+class ContactRejected(NotSent):
+    """A Z-API recusou este contato. Os outros podem seguir."""
+
+    def __init__(self, message: str, attempts: int) -> None:
+        super().__init__(message)
+        self.attempts = attempts
+
+
+@dataclass(frozen=True)
+class Supabase:
+    url: str
+    key: str
+    timeout: float
+
+    def request(
+        self,
+        method: str,
+        table: str,
+        params: dict[str, str | int] | None = None,
+        body: dict[str, str | int] | None = None,
+        accepted: tuple[int, ...] = (),
+    ) -> requests.Response:
+        try:
+            response = requests.request(
+                method,
+                f"{self.url.rstrip('/')}/rest/v1/{table}",
+                headers={
+                    "apikey": self.key,
+                    "Authorization": f"Bearer {self.key}",
+                    "Prefer": "return=minimal",
+                },
+                params=params,
+                json=body,
+                timeout=self.timeout,
+            )
+        except requests.RequestException as exc:
+            raise RuntimeError(f"Falha ao acessar a tabela '{table}' no Supabase.") from exc
+
+        if response.status_code == 404:
+            raise RuntimeError(f"Tabela '{table}' não existe no Supabase. Execute o setup.sql atualizado.")
+        if not response.ok and response.status_code not in accepted:
+            raise RuntimeError(f"Supabase retornou HTTP {response.status_code} na tabela '{table}'.")
+        return response
+
+    def rows(self, table: str, select: str, order: str) -> Iterator[dict]:
+        """Lê a tabela inteira em páginas: o Supabase corta respostas grandes."""
+        offset = 0
+        while True:
+            params: dict[str, str | int] = {
+                "select": select,
+                "order": order,
+                "limit": PAGE_SIZE,
+                "offset": offset,
+            }
+            try:
+                page = self.request("GET", table, params).json()
+            except ValueError as exc:
+                raise RuntimeError("Supabase retornou uma resposta inválida.") from exc
+            if not isinstance(page, list) or not all(isinstance(row, dict) for row in page):
+                raise RuntimeError("Resposta inesperada do Supabase.")
+            if not page:
+                return
+            yield from page
+            offset += len(page)
 
 
 def get_required_env(name: str) -> str:
@@ -66,7 +140,7 @@ def get_jwt_role(token: str) -> str | None:
     except (UnicodeError, ValueError, json.JSONDecodeError):
         return None
 
-    role = data.get("role")
+    role = data.get("role") if isinstance(data, dict) else None
     return role if isinstance(role, str) else None
 
 
@@ -114,7 +188,7 @@ def get_float_env(name: str, default: float, minimum: float = 0.0) -> float:
     except ValueError as exc:
         raise RuntimeError(f"Variável {name} deve ser numérica.") from exc
 
-    if parsed < minimum:
+    if not math.isfinite(parsed) or parsed < minimum:
         raise RuntimeError(f"Variável {name} deve ser maior ou igual a {minimum}.")
     return parsed
 
@@ -130,66 +204,26 @@ def mask_phone(phone: str) -> str:
     return f"{'*' * (len(digits) - 4)}{digits[-4:]}"
 
 
-def fetch_contacts(
-    supabase_url: str,
-    supabase_key: str,
-    table_name: str,
-    limit: int,
-    timeout: float,
-) -> list[Contact]:
-    base_url = supabase_url.rstrip("/")
-    url = f"{base_url}/rest/v1/{table_name}"
-    headers = {
-        "apikey": supabase_key,
-        "Authorization": f"Bearer {supabase_key}",
-    }
-    params: dict[str, str | int] = {
-        "select": "nome,telefone",
-        "limit": limit,
-        "order": "created_at.asc",
-    }
-
-    try:
-        response = requests.get(url, headers=headers, params=params, timeout=timeout)
-    except requests.RequestException as exc:
-        raise RuntimeError("Falha ao buscar contatos no Supabase.") from exc
-
-    if not response.ok:
-        raise RuntimeError(f"Supabase retornou HTTP {response.status_code}.")
-
-    try:
-        data = response.json()
-    except ValueError as exc:
-        raise RuntimeError("Supabase retornou uma resposta inválida.") from exc
-
-    if not isinstance(data, list):
-        raise RuntimeError("Resposta inesperada do Supabase.")
-
+def fetch_contacts(supabase: Supabase, table: str, limit: int, handled: set[str]) -> list[Contact]:
+    """Os próximos `limit` contatos, por ordem de cadastro, que ainda não estão em `handled`."""
     contacts: list[Contact] = []
     used_phones: set[str] = set()
 
-    for row in data:
-        if not isinstance(row, dict):
-            logging.warning("Contato ignorado por formato inválido.")
-            continue
-
-        nome = str(row.get("nome", "")).strip()
-        telefone = normalize_phone(str(row.get("telefone", "")))
+    for row in supabase.rows(table, select="nome,telefone", order="created_at.asc,id.asc"):
+        nome = str(row.get("nome") or "").strip()
+        telefone = normalize_phone(str(row.get("telefone") or ""))
 
         if not nome or not telefone:
             logging.warning("Contato ignorado por nome/telefone ausente ou inválido.")
             continue
-
+        if telefone in handled:
+            continue
         if telefone in used_phones:
-            logging.warning(
-                "Contato ignorado por telefone duplicado: %s",
-                mask_phone(telefone),
-            )
+            logging.warning("Contato ignorado por telefone duplicado: %s", mask_phone(telefone))
             continue
 
         used_phones.add(telefone)
         contacts.append(Contact(nome=nome, telefone=telefone))
-
         if len(contacts) >= limit:
             break
 
@@ -198,6 +232,14 @@ def fetch_contacts(
 
 def build_message(contact_name: str) -> str:
     return MESSAGE_TEMPLATE.format(nome=contact_name.strip())
+
+
+def unknown_result(reason: str) -> RuntimeError:
+    """O pedido pode ter chegado e a mensagem pode ter saído. Repetir arrisca mandar duas vezes."""
+    return RuntimeError(
+        f"Envio com resultado desconhecido ({reason}): a mensagem pode ter sido entregue. "
+        "Este contato não será tentado de novo. Confira no WhatsApp."
+    )
 
 
 def send_text_message(
@@ -209,11 +251,11 @@ def send_text_message(
     timeout: float,
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     backoff_seconds: float = DEFAULT_BACKOFF_SECONDS,
-) -> None:
-    """Envia uma mensagem, repetindo apenas falhas transitórias.
+) -> int:
+    """Envia uma mensagem e devolve quantas tentativas usou.
 
-    Repetir um erro definitivo (4xx, payload inválido) não resolve e pode
-    piorar: a Z-API conta tentativas e bloqueia número que insiste.
+    Só repete quando é certo que a mensagem não saiu. `NotSent` também quer dizer
+    isso; qualquer outro erro é resultado desconhecido.
     """
     url = f"https://api.z-api.io/instances/{instance_id}/token/{token}/send-text"
     headers = {
@@ -236,20 +278,19 @@ def send_text_message(
             # A conexão nem abriu: o pedido não chegou à Z-API. Repetir é seguro.
             last_error = f"falha de rede ({type(exc).__name__})"
         except requests.RequestException as exc:
-            # O pedido pode ter chegado e a mensagem pode ter saído. Repetir
-            # arrisca mandar duas vezes; parar e deixar uma pessoa conferir.
-            raise RuntimeError(
-                f"Envio com resultado desconhecido ({type(exc).__name__}): a mensagem "
-                "pode ter sido entregue. Confira no WhatsApp antes de rodar de novo."
-            ) from exc
+            raise unknown_result(type(exc).__name__) from exc
         else:
             if response.ok:
-                return
+                return attempt
 
             last_error = f"HTTP {response.status_code}"
 
+            if response.status_code >= 500:
+                raise unknown_result(last_error)
+            if response.status_code in CONFIGURATION_STATUS_CODES:
+                raise NotSent(f"Z-API retornou {last_error}. Confira a instância e os tokens.")
             if response.status_code not in RETRYABLE_STATUS_CODES:
-                raise RuntimeError(f"Z-API retornou HTTP {response.status_code}.")
+                raise ContactRejected(f"Z-API retornou {last_error}.", attempt)
 
         if is_last_attempt:
             break
@@ -265,88 +306,26 @@ def send_text_message(
         if wait > 0:
             time.sleep(wait)
 
-    raise RuntimeError(f"Falha ao enviar mensagem pela Z-API após {max_attempts} tentativa(s): {last_error}.")
+    raise NotSent(f"Falha ao enviar mensagem pela Z-API após {max_attempts} tentativa(s): {last_error}.")
 
 
-def was_delivered(
-    supabase_url: str,
-    supabase_key: str,
-    table_name: str,
-    phone: str,
-    timeout: float,
-) -> bool:
-    """Consulta se este telefone já recebeu a mensagem em uma execução anterior."""
-    url = f"{supabase_url.rstrip('/')}/rest/v1/{table_name}"
-    headers = {
-        "apikey": supabase_key,
-        "Authorization": f"Bearer {supabase_key}",
-    }
-    params = {
-        "phone": f"eq.{phone}",
-        "status": "eq.sent",
-        "select": "phone",
-        "limit": 1,
-    }
-
-    try:
-        response = requests.get(url, headers=headers, params=params, timeout=timeout)
-    except requests.RequestException as exc:
-        raise RuntimeError("Falha ao consultar entregas no Supabase.") from exc
-
-    if response.status_code == 404:
-        raise RuntimeError(
-            f"Tabela '{table_name}' não existe no Supabase. "
-            "Execute novamente o setup.sql atualizado antes de enviar."
-        )
-    if not response.ok:
-        raise RuntimeError(
-            f"Supabase retornou HTTP {response.status_code} ao consultar entregas."
-        )
-
-    try:
-        data = response.json()
-    except ValueError as exc:
-        raise RuntimeError("Supabase retornou uma resposta inválida ao consultar entregas.") from exc
-
-    if not isinstance(data, list):
-        raise RuntimeError("Resposta inesperada do Supabase ao consultar entregas.")
-
-    return len(data) > 0
+def fetch_handled_phones(supabase: Supabase, table: str) -> set[str]:
+    """Telefones que já têm linha em `deliveries`, qualquer que seja o status."""
+    return {str(row.get("phone")) for row in supabase.rows(table, select="phone", order="phone.asc")}
 
 
-def mark_delivered(
-    supabase_url: str,
-    supabase_key: str,
-    table_name: str,
-    phone: str,
-    timeout: float,
-) -> None:
-    """Registra a entrega. Chave primária em `phone` impede duplicata."""
-    url = f"{supabase_url.rstrip('/')}/rest/v1/{table_name}"
-    headers = {
-        "apikey": supabase_key,
-        "Authorization": f"Bearer {supabase_key}",
-        "Content-Type": "application/json",
-        "Prefer": "resolution=merge-duplicates,return=minimal",
-    }
-    params = {"on_conflict": "phone"}
-    payload = {"phone": phone, "status": "sent"}
+def reserve_delivery(supabase: Supabase, table: str, phone: str) -> bool:
+    """Grava 'sending' antes do envio. A chave primária faz só um worker conseguir."""
+    response = supabase.request("POST", table, body={"phone": phone, "status": "sending"}, accepted=(409,))
+    return response.status_code != 409
 
-    try:
-        response = requests.post(
-            url,
-            headers=headers,
-            params=params,
-            json=payload,
-            timeout=timeout,
-        )
-    except requests.RequestException as exc:
-        raise RuntimeError("Falha ao registrar entrega no Supabase.") from exc
 
-    if not response.ok:
-        raise RuntimeError(
-            f"Supabase retornou HTTP {response.status_code} ao registrar a entrega."
-        )
+def record_delivery(supabase: Supabase, table: str, phone: str, status: str, attempts: int) -> None:
+    supabase.request("PATCH", table, {"phone": f"eq.{phone}"}, {"status": status, "attempts": attempts})
+
+
+def release_delivery(supabase: Supabase, table: str, phone: str) -> None:
+    supabase.request("DELETE", table, {"phone": f"eq.{phone}"})
 
 
 def main() -> None:
@@ -379,6 +358,8 @@ def main() -> None:
         minimum=0.0,
     )
 
+    supabase = Supabase(supabase_url, supabase_key, request_timeout)
+
     if dry_run:
         print("DRY_RUN ativo: nenhuma mensagem real será enviada.")
     else:
@@ -387,21 +368,15 @@ def main() -> None:
         zapi_token = get_required_env("ZAPI_TOKEN")
         zapi_client_token = get_required_env("ZAPI_CLIENT_TOKEN")
 
-    contacts = fetch_contacts(
-        supabase_url=supabase_url,
-        supabase_key=supabase_key,
-        table_name=table_name,
-        limit=contact_limit,
-        timeout=request_timeout,
-    )
+    handled = fetch_handled_phones(supabase, delivery_table)
+    contacts = fetch_contacts(supabase, table_name, contact_limit, handled)
     if not contacts:
-        print("Nenhum contato encontrado.")
+        print("Nenhum contato pendente.")
         return
 
     for contact in contacts:
         name = contact.nome
         phone = contact.telefone
-
         message = build_message(name)
         safe_phone = mask_phone(phone)
 
@@ -409,34 +384,30 @@ def main() -> None:
             print(f"[DRY_RUN] {name} ({safe_phone}): {message}")
             continue
 
-        if was_delivered(
-            supabase_url=supabase_url,
-            supabase_key=supabase_key,
-            table_name=delivery_table,
-            phone=phone,
-            timeout=request_timeout,
-        ):
-            print(f"Ignorado, já entregue: {name} ({safe_phone}).")
+        if not reserve_delivery(supabase, delivery_table, phone):
+            print(f"Ignorado, outra execução já pegou: {name} ({safe_phone}).")
             continue
 
-        send_text_message(
-            instance_id=zapi_instance_id,
-            token=zapi_token,
-            client_token=zapi_client_token,
-            phone=phone,
-            message=message,
-            timeout=request_timeout,
-            max_attempts=max_attempts,
-            backoff_seconds=backoff_seconds,
-        )
-        mark_delivered(
-            supabase_url=supabase_url,
-            supabase_key=supabase_key,
-            table_name=delivery_table,
-            phone=phone,
-            timeout=request_timeout,
-        )
-        print(f"Mensagem enviada para {name} ({safe_phone}).")
+        try:
+            attempts = send_text_message(
+                instance_id=zapi_instance_id,
+                token=zapi_token,
+                client_token=zapi_client_token,
+                phone=phone,
+                message=message,
+                timeout=request_timeout,
+                max_attempts=max_attempts,
+                backoff_seconds=backoff_seconds,
+            )
+        except ContactRejected as error:
+            record_delivery(supabase, delivery_table, phone, "failed", error.attempts)
+            print(f"Falhou para {name} ({safe_phone}): {error}")
+        except NotSent:
+            release_delivery(supabase, delivery_table, phone)
+            raise
+        else:
+            record_delivery(supabase, delivery_table, phone, "sent", attempts)
+            print(f"Mensagem enviada para {name} ({safe_phone}).")
         time.sleep(send_delay)
 
 

@@ -45,3 +45,15 @@ Registro curto do que foi decidido e por quê. Não reescreva uma decisão antig
 **Consequência:** `ConnectTimeout` é repetido; qualquer outra falha de rede para o worker com "resultado desconhecido" e pede conferência humana.
 
 **Em aberto:** `504` tem a mesma ambiguidade e ainda é repetido. Ver limitações no README.
+
+---
+
+## D-006 — A linha em `deliveries` é gravada antes do envio (substitui o limite da D-003 e fecha a D-005)
+
+**Por quê:** gravar depois deixava uma janela: se o envio desse certo e a gravação falhasse, a próxima execução mandava de novo. Duas execuções ao mesmo tempo também mandavam duas vezes.
+
+**Consequência:** a linha entra como `sending` e a chave primária deixa só um worker passar. Vira `sent` ou `failed`. Se com certeza a mensagem não saiu, a linha é apagada. Se não dá para saber (`5xx`, timeout de leitura), fica `sending` e uma pessoa confere. `5xx` não é mais repetido.
+
+**Também muda:** o worker pula quem já tem linha e pega os próximos, então o 4º contato é alcançado. Um contato recusado não trava os outros; `401`, `403` e `404` param tudo, porque o problema é a credencial.
+
+**Exige:** executar o `setup.sql` de novo, por causa do status `sending`.

@@ -23,17 +23,20 @@ Cada trava abaixo responde a um desses.
 ## Como funciona
 
 ```text
-.env ──► valida configuração ──► DRY_RUN? ── sim ──► só imprime o que seria enviado
-                                     │
-                                    não (exige LIVE_SEND_CONFIRM=I_UNDERSTAND)
-                                     │
-Supabase: contacts ──► até 3 contatos, sem telefone repetido
-                                     │
-         para cada contato: já está em deliveries como 'sent'? ── sim ──► pula
-                                     │ não
-                        Z-API send-text (retry só no que é seguro repetir)
-                                     │
-                         grava em deliveries (phone = chave primária)
+.env ──► valida configuração
+                 │
+Supabase ──► até 3 contatos que ainda não têm linha em deliveries
+                 │
+             DRY_RUN? ── sim ──► só imprime o que seria enviado
+                 │ não (exige LIVE_SEND_CONFIRM=I_UNDERSTAND)
+para cada contato:
+    grava 'sending' em deliveries ── já existe? ──► pula
+                 │
+    Z-API send-text
+                 ├── ok                      ──► 'sent'
+                 ├── contato recusado (4xx)  ──► 'failed', segue para o próximo
+                 ├── com certeza não saiu    ──► apaga a linha e para
+                 └── não dá para saber       ──► fica 'sending' e para
 ```
 
 Todo o código está em [`main.py`](main.py); os testes em [`tests/test_main.py`](tests/test_main.py).
@@ -46,14 +49,14 @@ Todo o código está em [`main.py`](main.py); os testes em [`tests/test_main.py`
 | Envio real exige `DRY_RUN=false` **e** `LIVE_SEND_CONFIRM=I_UNDERSTAND` | `require_live_send_confirmation` |
 | Chave `anon`/`publishable` do Supabase é recusada | `validate_supabase_backend_key` |
 | RLS ligado e acesso de `anon`/`authenticated` revogado nas duas tabelas | `setup.sql` |
-| Tabela `deliveries` impede reenvio; se ela não existir, o worker para | `was_delivered`, `mark_delivered` |
-| Retry só em `408/425/429/5xx` e em timeout de **conexão** | `send_text_message` |
-| Timeout de **leitura** para o worker: a mensagem pode ter saído | `send_text_message` |
+| A linha em `deliveries` é gravada **antes** do envio; se a tabela não existir, o worker para | `reserve_delivery` |
+| Retry só em `408/425/429` e em timeout de **conexão** | `send_text_message` |
+| `5xx` e timeout de **leitura** param o worker: a mensagem pode ter saído | `unknown_result` |
 | Telefone mascarado no log (`*********0000`) | `mask_phone` |
 
 ## Como rodar
 
-1. No **SQL Editor** do Supabase, execute [`setup.sql`](setup.sql). Ele cria `contacts` e `deliveries` com RLS.
+1. No **SQL Editor** do Supabase, execute [`setup.sql`](setup.sql). Ele cria `contacts` e `deliveries` com RLS. Quem já usava uma versão anterior precisa executar de novo.
 2. Cadastre só contatos fictícios, seus ou que autorizaram.
 3. Configure o ambiente:
 
@@ -80,6 +83,8 @@ DRY_RUN=false
 LIVE_SEND_CONFIRM=I_UNDERSTAND
 ```
 
+Cada execução pega os próximos 3 pendentes. Quem já tem linha em `deliveries` não é tentado de novo; para tentar outra vez, confira no WhatsApp e apague a linha.
+
 Variáveis opcionais (`REQUEST_TIMEOUT`, `SEND_DELAY_SECONDS`, `MAX_ATTEMPTS`, `RETRY_BACKOFF_SECONDS`, `DELIVERY_TABLE`) estão em [`.env.example`](.env.example).
 
 ## Testes
@@ -88,22 +93,19 @@ Variáveis opcionais (`REQUEST_TIMEOUT`, `SEND_DELAY_SECONDS`, `MAX_ATTEMPTS`, `
 python -m unittest discover -s tests -v
 ```
 
-Os testes não usam rede: `requests` é substituído por mocks. O CI roda em Python 3.11 e 3.13 e audita as dependências com `pip-audit`.
+Os testes não usam rede: Supabase e Z-API são simulados em memória. O CI roda em Python 3.11 e 3.13 e audita as dependências com `pip-audit`.
 
 ## Limitações conhecidas
 
 - **Nunca rodou contra Supabase e Z-API reais em ambiente de teste.** Tudo que está verificado está verificado com mocks.
-- **Sempre os mesmos três.** A consulta pega os 3 primeiros por `created_at` e não filtra quem já recebeu. Depois que eles recebem, as próximas execuções só pulam — o 4º contato nunca é alcançado.
-- **Janela entre enviar e registrar.** Se o envio der certo e a gravação em `deliveries` falhar, a próxima execução manda de novo.
-- **`5xx` ainda é repetido.** Um `504` pode significar que a Z-API enviou e só a resposta se perdeu; hoje isso é tratado como falha transitória.
-- **Falha não é registrada.** As colunas `status='failed'` e `attempts` existem em `setup.sql`, mas o worker só grava entregas bem-sucedidas. Um erro definitivo interrompe a execução.
-- **`DRY_RUN` não consulta `deliveries`.** O modo seguro mostra também quem seria pulado no envio real.
+- **Resultado desconhecido pede uma pessoa.** Depois de `5xx` ou timeout de leitura, a linha fica em `sending` e aquele contato espera conferência. O worker não tem como perguntar à Z-API se a mensagem saiu.
+- **Lê a tabela inteira a cada execução.** Serve para poucos contatos; para muitos, o filtro teria que ser feito no banco.
 
 ## O que eu aprendi
 
 - **Padrão seguro é decisão de projeto.** Deixar `DRY_RUN=true` por padrão e exigir uma confirmação digitada custa uma linha e elimina o pior erro possível.
 - **Idempotência precisa de estado.** Avisar "rode só uma vez" no README não impede nada. Uma chave primária em `deliveries.phone` impede.
-- **Nem toda falha pode ser repetida.** Repetir um `429` é correto; repetir depois de um timeout de leitura pode mandar a mensagem duas vezes. A diferença é saber se o pedido chegou ao servidor ([demanda 002](demandas/002-timeout-sem-reenvio/README.md)).
+- **Nem toda falha pode ser repetida.** Repetir um `429` é correto; repetir depois de um `504` ou de um timeout de leitura pode mandar a mensagem duas vezes. A diferença é saber se o pedido chegou ao servidor ([demanda 002](demandas/002-timeout-sem-reenvio/README.md)).
 - **Falhar é melhor que duplicar.** Se a tabela de entregas não existe, o worker para em vez de seguir sem controle.
 - **Segredo também se protege no código.** Recusar chave `anon` e mascarar telefone no log são verificações pequenas que não dependem de alguém lembrar.
 
